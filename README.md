@@ -58,8 +58,8 @@ results = model.predict("img.jpg", predictor=TopkPredictor)                  # d
 results = model.predict("img.jpg", predictor=partial(TopkPredictor, topk=3))  # k=3
 ```
 
-- Works with stock and objectness models on the external-NMS path (`nms=None`/`True`); for objectness models scores are `σ(cls)·σ(obj)`, matching `boxes.conf`.
-- End-to-end NMS-free outputs (`nms=False`) are already reduced to top-1 before post-processing — falls back to stock behavior with a warning.
+- Works with stock and objectness models on the external-NMS path (`nms=None`/`True`) — including exported raw-output formats whose `(B, 4+nc, N)` layout is preserved (verified: **ONNX** and **TorchScript**, exact parity with PyTorch). For objectness models scores are `σ(cls)·σ(obj)`, matching `boxes.conf`.
+- Exports with the detections already reduced to top-1 (end-to-end NMS-free `nms=False`, or embedded-NMS `nms=True`) fall back to stock behavior with a warning.
 
 ## Design
 
