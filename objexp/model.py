@@ -7,11 +7,27 @@ from ultralytics.utils.loss import E2ELoss
 from ultralytics.utils.torch_utils import initialize_weights
 
 from .head import ObjDetect
-from .loss import ObjectnessLoss
+from .loss import IgnoreRegionLoss, ObjectnessLoss
 
 
-class ObjDetectModel(DetectionModel):
+class IgnoreRegionModel(DetectionModel):
+    """YOLO detection model with an ignore-aware loss and stock predictions."""
+
+    loss_class = IgnoreRegionLoss
+
+    def init_criterion(self):
+        """Build the loss criterion for the model's detection head."""
+        return (
+            E2ELoss(self, self.loss_class)
+            if getattr(self.model[-1], "one2one_cv2", None) is not None
+            else self.loss_class(self)
+        )
+
+
+class ObjDetectModel(IgnoreRegionModel):
     """YOLO detection model whose stock head is swapped for :class:`ObjDetect` and trained with :class:`ObjectnessLoss`."""
+
+    loss_class = ObjectnessLoss
 
     def __init__(self, cfg: str | dict = "yolo26.yaml", ch: int = 3, nc: int | None = None, verbose: bool = True):
         """Build the stock model from its YAML, then replace the head with the objectness variant.
@@ -36,15 +52,3 @@ class ObjDetectModel(DetectionModel):
         head.bias_init()
         initialize_weights(head)
         self.model[-1] = head
-
-    def init_criterion(self):
-        """Initialize the objectness loss, wrapped in E2ELoss for dual-head models.
-
-        Returns:
-            (ObjectnessLoss | E2ELoss): Loss criterion matching the head layout.
-        """
-        return (
-            E2ELoss(self, ObjectnessLoss)
-            if getattr(self.model[-1], "one2one_cv2", None) is not None
-            else ObjectnessLoss(self)
-        )

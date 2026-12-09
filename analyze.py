@@ -8,13 +8,13 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-
 from ultralytics import YOLO
-from ultralytics.models.yolo.detect import DetectionValidator
 from ultralytics.utils import YAML
 
+from objexp import IgnoreRegionValidator
 
-class StatsValidator(DetectionValidator):
+
+class StatsValidator(IgnoreRegionValidator):
     """Detection validator that keeps the raw per-prediction match statistics on its metrics object."""
 
     def get_stats(self) -> dict:

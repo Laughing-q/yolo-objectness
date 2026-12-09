@@ -11,7 +11,7 @@ git clone https://github.com/Laughing-q/yolo-objectness.git
 cd yolo-objectness
 ```
 
-- Requirements: Python ≥ 3.8, PyTorch ≥ 1.8, `ultralytics` (developed against 8.4.215). No new dependencies.
+- Requirements: `ultralytics` and PyTorch. Ignore regions were verified with Ultralytics 8.4.231 and PyTorch 2.13.
 - Always run from the repo root so `objexp` is importable — checkpoints pickle the custom model class.
 
 **Train** — both arms share the benchmark protocol (`train.py`); `--arm` is the only difference:
@@ -39,11 +39,45 @@ model = YOLO("yolo26n.pt")
 model.train(trainer=ObjectnessTrainer, data="data.yaml", epochs=100)  # objectness arm
 ```
 
-- `ObjectnessTrainer` overrides only `get_model()` (builds `ObjDetectModel`); the validator, predictor and dataloaders are stock.
+- `ObjectnessTrainer` builds `ObjDetectModel` and uses the stock dataloaders and validator unless the dataset enables ignore regions.
 - `ObjDetectModel.init_criterion()` returns `E2ELoss(self, ObjectnessLoss)` for dual-head models (yolo26) or `ObjectnessLoss(self)` otherwise.
-- Loading a trained checkpoint requires `objexp` on the path: `YOLO("runs/.../best.pt")` works from the repo root.
+- Load objectness and ignore-aware baseline checkpoints from the repo root so `YOLO("runs/.../best.pt")` can import `objexp`.
 
-**Top-k class scores per predicted object** — `TopkPredictor` returns the k highest class scores of each detection (sorted descending; column 0 mirrors the final `boxes.cls`/`boxes.conf`), with adjustable `k`:
+### Optional ignore regions
+
+```text
+data.yaml                   # ignore_regions: true
+images/train/board.jpg      # image
+labels/train/board.txt      # regular YOLO labels
+labels/train/board.ignore   # one normalized cx cy w h rectangle per line
+```
+
+A `board.ignore` row could be `0.75 0.25 0.20 0.30`. Missing and empty files are allowed. Add sidecars under `labels/val/` to enable filtering for validation images too.
+
+```mermaid
+flowchart LR
+    R[Ignore regions] -->|Train| T[Mask loss]
+    R -->|Validate| V[Filter eval]
+```
+
+- **Training** masks background loss for anchor centers inside a region. Assigned positives keep their full loss.
+- **Validation** skips detections when one region covers at least half their area, unless they overlap a same-class label at IoU ≥ 0.50.
+
+Pass the overrides explicitly for standalone Python use.
+
+```python
+from objexp import IgnoreRegionTrainer, IgnoreRegionValidator
+from ultralytics import YOLO
+
+YOLO("yolo26n.pt").train(trainer=IgnoreRegionTrainer, data="data.yaml")
+YOLO("runs/detect/train/weights/best.pt").val(validator=IgnoreRegionValidator, data="data.yaml")
+```
+
+When resuming an interrupted run with `resume=True`, pass the same `trainer=` class to continue using its region files.
+
+### Top-k class scores per predicted object
+
+`TopkPredictor` returns the k highest class scores of each detection in descending order. Column 0 mirrors the final `boxes.cls` and `boxes.conf`.
 
 ```python
 from functools import partial
@@ -75,25 +109,14 @@ results = model.predict("img.jpg", predictor=partial(TopkPredictor, topk=3))  # 
 - Pretrained transfer reuses the stock intersect-dict load; only the obj branch starts random.
 
 ```mermaid
-flowchart LR
-    subgraph shared["Shared neck P3/8 · P4/16 · P5/32"]
-        F[feature maps]
-    end
-    F --> CV2["cv2 → box (DFL/L1)"]
-    F --> CV3["cv3 → cls logits (nc)"]
-    F --> CV4["cv4 → obj logit (1)"]
-    CV3 --> MUL["conf = σ(cls) × σ(obj)"]
-    CV4 --> MUL
-```
-
-```mermaid
-flowchart TB
-    S["TAL ranking = (σ(cls)·σ(obj)).detach()"] --> M["TaskAlignedAssigner: gt ↔ anchors"]
-    M --> POS["positive anchors"]
-    M --> ALL["all anchors"]
-    POS --> L1["cls BCE → P(class | object), one-hot"]
-    POS --> L2["box L1 + IoU"]
-    ALL --> L3["obj BCE → target = matched-box CIoU"]
+flowchart TD
+    F[Features] --> B[Boxes]
+    F --> C[Class scores]
+    F --> O[Objectness]
+    C --> S[Confidence]
+    O --> S
+    B --> A[Assign targets]
+    S --> A
 ```
 
 ## Experiment results
@@ -124,11 +147,13 @@ Full experiment record (training curves, prediction panels, per-class AP, confus
 
 ```
 objexp/
+├── data.py      # Optional region sidecars and batch annotations
 ├── head.py      # ObjDetect(Detect): cv4/one2one_cv4 objectness convs, conf = σ(cls)·σ(obj)
-├── loss.py      # ObjectnessLoss(v8DetectionLoss): v5 targets (obj ← CIoU, cls ← one-hot)
+├── loss.py      # IgnoreRegionLoss and YOLOv5-style ObjectnessLoss
 ├── model.py     # ObjDetectModel(DetectionModel): head swap + init_criterion
-├── trainer.py   # ObjectnessTrainer(DetectionTrainer): get_model override
-└── topk.py      # TopkPredictor: top-k class scores per predicted object
+├── trainer.py   # Baseline and objectness trainer overrides
+├── topk.py      # TopkPredictor: top-k class scores per predicted object
+└── validator.py # Optional detection filtering for validation metrics
 train.py         # --arm baseline|objectness, benchmark protocol
 analyze.py       # multi-arm val comparison: report.md, TP-conf histograms, confusion
 ```
