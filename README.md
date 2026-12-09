@@ -55,14 +55,13 @@ labels/train/board.ignore   # one normalized cx cy w h rectangle per line
 A `board.ignore` row could be `0.75 0.25 0.20 0.30`. Missing and empty files are allowed. Add sidecars under `labels/val/` to enable filtering for validation images too.
 
 ```mermaid
-flowchart TD
-    T["Training<br/>Augment image and regions together"] --> A{"Background anchor's fixed<br/>center inside a region?"}
-    A -->|Yes| B["Skip background loss<br/>Classification in baseline<br/>Objectness in objectness arm"]
-    A -->|No| C["Use normal loss<br/>Labeled positives still count"]
-    V["Validation<br/>Check postprocessed detections"] --> D{"Region covers ≥50% of detection area<br/>and no same-class label at IoU ≥0.50?"}
-    D -->|Yes| E["Exclude from metrics"]
-    D -->|No| F["Score normally"]
+flowchart LR
+    R[Ignore regions] -->|Train| T[Mask loss]
+    R -->|Validate| V[Filter eval]
 ```
+
+- **Training** masks background loss for anchor centers inside a region. Assigned positives keep their full loss.
+- **Validation** skips detections when one region covers at least half their area, unless they overlap a same-class label at IoU ≥ 0.50.
 
 Pass the overrides explicitly for standalone Python use.
 
@@ -110,25 +109,14 @@ results = model.predict("img.jpg", predictor=partial(TopkPredictor, topk=3))  # 
 - Pretrained transfer reuses the stock intersect-dict load; only the obj branch starts random.
 
 ```mermaid
-flowchart LR
-    subgraph shared["Shared neck P3/8 · P4/16 · P5/32"]
-        F[feature maps]
-    end
-    F --> CV2["cv2 → box (DFL/L1)"]
-    F --> CV3["cv3 → cls logits (nc)"]
-    F --> CV4["cv4 → obj logit (1)"]
-    CV3 --> MUL["conf = σ(cls) × σ(obj)"]
-    CV4 --> MUL
-```
-
-```mermaid
-flowchart TB
-    S["TAL ranking = (σ(cls)·σ(obj)).detach()"] --> M["TaskAlignedAssigner: gt ↔ anchors"]
-    M --> POS["positive anchors"]
-    M --> ALL["all anchors"]
-    POS --> L1["cls BCE → P(class | object), one-hot"]
-    POS --> L2["box L1 + IoU"]
-    ALL --> L3["obj BCE → target = matched-box CIoU"]
+flowchart TD
+    F[Features] --> B[Boxes]
+    F --> C[Class scores]
+    F --> O[Objectness]
+    C --> S[Confidence]
+    O --> S
+    B --> A[Assign targets]
+    S --> A
 ```
 
 ## Experiment results
