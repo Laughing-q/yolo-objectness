@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ultralytics import YOLO
 
-from objexp import ObjectnessTrainer
+from objexp import IgnoreRegionTrainer, ObjectnessTrainer
 
 DATASETS = {
     "coco8": "coco8.yaml",
@@ -41,7 +41,8 @@ def main() -> None:
     data = DATASETS.get(args.data, args.data)
     data_key = (Path(data).parent.name or Path(data).stem) if data.endswith((".yaml", ".yml")) else args.data
     name = f"{data_key}-{args.arm}"
-    overrides = dict(
+    YOLO(args.model).train(
+        trainer=ObjectnessTrainer if args.arm == "objectness" else IgnoreRegionTrainer,
         data=data,
         epochs=args.epochs,
         patience=100,
@@ -57,11 +58,6 @@ def main() -> None:
         project=args.project,
         name=name,
     )
-    model = YOLO(args.model)
-    if args.arm == "objectness":
-        model.train(trainer=ObjectnessTrainer, **overrides)
-    else:
-        model.train(**overrides)
 
 
 if __name__ == "__main__":

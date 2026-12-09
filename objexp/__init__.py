@@ -4,6 +4,16 @@ from .head import ObjDetect
 from .loss import ObjectnessLoss
 from .model import ObjDetectModel
 from .topk import TopkPredictor, predict_topk
-from .trainer import ObjectnessTrainer
+from .trainer import IgnoreRegionTrainer, ObjectnessTrainer
+from .validator import IgnoreRegionValidator
 
-__all__ = "ObjDetect", "ObjectnessLoss", "ObjDetectModel", "ObjectnessTrainer", "TopkPredictor", "predict_topk"
+__all__ = (
+    "IgnoreRegionTrainer",
+    "IgnoreRegionValidator",
+    "ObjDetect",
+    "ObjDetectModel",
+    "ObjectnessLoss",
+    "ObjectnessTrainer",
+    "TopkPredictor",
+    "predict_topk",
+)

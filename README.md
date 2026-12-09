@@ -11,7 +11,7 @@ git clone https://github.com/Laughing-q/yolo-objectness.git
 cd yolo-objectness
 ```
 
-- Requirements: Python ≥ 3.8, PyTorch ≥ 1.8, `ultralytics` (developed against 8.4.215). No new dependencies.
+- Requirements: `ultralytics` and PyTorch. Ignore regions were verified with Ultralytics 8.4.231 and PyTorch 2.13.
 - Always run from the repo root so `objexp` is importable — checkpoints pickle the custom model class.
 
 **Train** — both arms share the benchmark protocol (`train.py`); `--arm` is the only difference:
@@ -39,11 +39,31 @@ model = YOLO("yolo26n.pt")
 model.train(trainer=ObjectnessTrainer, data="data.yaml", epochs=100)  # objectness arm
 ```
 
-- `ObjectnessTrainer` overrides only `get_model()` (builds `ObjDetectModel`); the validator, predictor and dataloaders are stock.
+- `ObjectnessTrainer` builds `ObjDetectModel` and uses the stock dataloaders and validator unless the dataset enables ignore regions.
 - `ObjDetectModel.init_criterion()` returns `E2ELoss(self, ObjectnessLoss)` for dual-head models (yolo26) or `ObjectnessLoss(self)` otherwise.
-- Loading a trained checkpoint requires `objexp` on the path: `YOLO("runs/.../best.pt")` works from the repo root.
+- Load objectness and ignore-aware baseline checkpoints from the repo root so `YOLO("runs/.../best.pt")` can import `objexp`.
 
-**Top-k class scores per predicted object** — `TopkPredictor` returns the k highest class scores of each detection (sorted descending; column 0 mirrors the final `boxes.cls`/`boxes.conf`), with adjustable `k`:
+### Optional ignore regions
+
+Set `ignore_regions: true` in `data.yaml`. For `images/train/board.jpg`, put rectangles in `labels/train/board.ignore`, one normalized `cx cy w h` row per rectangle. For example, `0.75 0.25 0.20 0.30` describes a rectangle centered at 75% of the image width and 25% of the image height. Use the same layout for validation images. Missing and empty region files are allowed. Keep class IDs and labeled objects in the usual `.txt` files.
+
+Both `train.py` arms carry the rectangles through image augmentations. During training, background anchors with centers inside those rectangles are excluded from classification loss in the baseline arm and objectness loss in the objectness arm. The fixed anchor centers keep the mask independent of the boxes the model predicts. Labeled positives still contribute their full loss.
+
+During validation, including `analyze.py`, a postprocessed detection is excluded from metrics when an ignore rectangle covers at least half of its predicted area, unless it has at least 0.5 IoU with a same-class label. Omit region files from the validation split to score every detection there. For standalone Python use, pass the trainers and validator explicitly:
+
+```python
+from objexp import IgnoreRegionTrainer, IgnoreRegionValidator
+from ultralytics import YOLO
+
+YOLO("yolo26n.pt").train(trainer=IgnoreRegionTrainer, data="data.yaml")
+YOLO("runs/detect/train/weights/best.pt").val(validator=IgnoreRegionValidator, data="data.yaml")
+```
+
+When resuming an interrupted run with `resume=True`, pass the same `trainer=` class to continue using its region files.
+
+### Top-k class scores per predicted object
+
+`TopkPredictor` returns the k highest class scores of each detection in descending order. Column 0 mirrors the final `boxes.cls` and `boxes.conf`.
 
 ```python
 from functools import partial
@@ -124,11 +144,13 @@ Full experiment record (training curves, prediction panels, per-class AP, confus
 
 ```
 objexp/
+├── data.py      # Optional region sidecars and batch annotations
 ├── head.py      # ObjDetect(Detect): cv4/one2one_cv4 objectness convs, conf = σ(cls)·σ(obj)
-├── loss.py      # ObjectnessLoss(v8DetectionLoss): v5 targets (obj ← CIoU, cls ← one-hot)
+├── loss.py      # IgnoreRegionLoss and YOLOv5-style ObjectnessLoss
 ├── model.py     # ObjDetectModel(DetectionModel): head swap + init_criterion
-├── trainer.py   # ObjectnessTrainer(DetectionTrainer): get_model override
-└── topk.py      # TopkPredictor: top-k class scores per predicted object
+├── trainer.py   # Baseline and objectness trainer overrides
+├── topk.py      # TopkPredictor: top-k class scores per predicted object
+└── validator.py # Optional detection filtering for validation metrics
 train.py         # --arm baseline|objectness, benchmark protocol
 analyze.py       # multi-arm val comparison: report.md, TP-conf histograms, confusion
 ```

@@ -5,53 +5,37 @@ from __future__ import annotations
 from typing import Any
 
 import torch
-
 from ultralytics.utils.loss import v8DetectionLoss
 from ultralytics.utils.metrics import bbox_iou
+from ultralytics.utils.ops import xywh2xyxy
 from ultralytics.utils.tal import make_anchors
 
 
-class ObjectnessLoss(v8DetectionLoss):
-    """Detection loss with YOLOv5-style factorized objectness/classification targets.
-
-    Differences from :class:`v8DetectionLoss`:
-    - The TaskAlignedAssigner ranks candidates with the combined score σ(cls) · σ(obj), matching inference confidence.
-    - The classification BCE is restricted to positive anchors with one-hot targets (P(class | object)); background
-      rejection moves to the objectness branch.
-    - An objectness BCE over all anchors regresses the CIoU of matched boxes at positive anchors, matching YOLOv5's
-      ``tobj = iou`` target (``utils/loss.py``).
-    """
-
-    def __init__(self, model: torch.nn.Module, tal_topk: int = 10, tal_topk2: int | None = None):
-        """Initialize the loss and append the objectness item to the loss names.
-
-        Args:
-            model (torch.nn.Module): Model whose head provides nc, reg_max and stride; must be de-parallelled.
-            tal_topk (int): Number of top anchors per ground truth in the TaskAlignedAssigner.
-            tal_topk2 (int | None): Optional second-stage top-k selection for one-to-one assignment.
-        """
-        super().__init__(model, tal_topk, tal_topk2)
-        self.loss_names = self.loss_names + ("obj_loss",)
+class IgnoreRegionLoss(v8DetectionLoss):
+    """Detection loss that skips background penalties inside ignore regions."""
 
     def get_assigned_targets_and_loss(
         self, preds: dict[str, torch.Tensor], batch: dict[str, Any], **assign_kwargs
     ) -> tuple:
-        """Calculate the box, cls, dfl and obj losses and return them with the assigned targets.
+        """Calculate detection losses with optional objectness and ignore regions.
 
         Args:
-            preds (dict[str, torch.Tensor]): Raw head outputs with "boxes", "scores", "obj" and "feats" keys.
-            batch (dict[str, Any]): Batch dict with image tensors and target annotations.
+            preds (dict[str, torch.Tensor]): Raw head outputs with boxes, scores, feats and optional obj logits.
+            batch (dict[str, Any]): Batch with image tensors, target annotations and optional ignore regions.
             **assign_kwargs (Any): Extra keyword arguments forwarded to the TaskAlignedAssigner.
 
         Returns:
-            (tuple): Assigned target tuple, the (box, cls, dfl, obj) loss tensor, and a detached loss items dict.
+            (tuple): Assigned targets, gain-scaled losses, and a dictionary of detached loss items.
         """
-        loss = torch.zeros(4, device=self.device)  # box, cls, dfl, obj
+        if "obj" not in preds and not len(batch.get("ignore_regions", ())):
+            return super().get_assigned_targets_and_loss(preds, batch, **assign_kwargs)
+
+        loss = torch.zeros(len(self.loss_names), device=self.device)
         pred_distri, pred_scores = (
             preds["boxes"].permute(0, 2, 1).contiguous(),
             preds["scores"].permute(0, 2, 1).contiguous(),
         )
-        pred_obj = preds["obj"].permute(0, 2, 1).contiguous()  # (bs, num_anchors, 1)
+        pred_obj = preds["obj"].permute(0, 2, 1).contiguous() if "obj" in preds else None
         anchor_points, stride_tensor = make_anchors(preds["feats"], self.stride, 0.5)
 
         dtype = pred_scores.dtype
@@ -67,8 +51,11 @@ class ObjectnessLoss(v8DetectionLoss):
         # Pboxes
         pred_bboxes = self.bbox_decode(anchor_points, pred_distri)  # xyxy, (b, h*w, 4)
 
+        assign_scores = pred_scores.detach().sigmoid()
+        if pred_obj is not None:
+            assign_scores *= pred_obj.detach().sigmoid()
         _, target_bboxes, target_scores, fg_mask, target_gt_idx = self.assigner(
-            (pred_scores.sigmoid() * pred_obj.sigmoid()).detach(),  # combined score ranks like inference confidence
+            assign_scores,
             (pred_bboxes.detach() * stride_tensor).type(gt_bboxes.dtype),
             anchor_points * stride_tensor,
             gt_labels,
@@ -79,29 +66,47 @@ class ObjectnessLoss(v8DetectionLoss):
 
         target_scores_sum = target_scores.sum().clamp_(min=1)  # on the device: no host sync
 
-        # YOLOv5-style targets: cls ← one-hot at positives, obj ← CIoU of matched boxes at positives
-        target_onehot = torch.zeros_like(pred_scores)
-        n_gt = gt_labels.shape[1]
-        if n_gt:
-            target_labels = gt_labels.squeeze(-1).gather(1, target_gt_idx.clamp(0, n_gt - 1).long())
-            target_onehot.scatter_(-1, target_labels.unsqueeze(-1).long(), 1.0)
+        ignored_background = None
+        regions = batch.get("ignore_regions")
+        if regions is not None and len(regions):
+            centers = (anchor_points.float() * stride_tensor) / imgsz.flip(0)
+            lo, hi = xywh2xyxy(regions[:, 1:]).unsqueeze(1).chunk(2, dim=-1)
+            inside = ((centers >= lo) & (centers <= hi)).all(dim=-1)
+            ignored = torch.zeros_like(fg_mask, dtype=torch.uint8).scatter_reduce_(
+                0, regions[:, :1].long().expand_as(inside), inside.byte(), reduce="amax"
+            )
+            ignored_background = (ignored.bool() & ~fg_mask).unsqueeze(-1)
 
-        # Cls loss on positive anchors only (P(class | object)), optional class weighting
-        bce_loss = self.bce(pred_scores, target_onehot) * fg_mask.unsqueeze(-1)
+        cls_target = target_scores.to(dtype)
+        if pred_obj is not None:
+            cls_target = torch.zeros_like(pred_scores)
+            n_gt = gt_labels.shape[1]
+            if n_gt:
+                target_labels = gt_labels.squeeze(-1).gather(1, target_gt_idx.clamp(0, n_gt - 1).long())
+                cls_target.scatter_(-1, target_labels.unsqueeze(-1).long(), 1.0)
+
+        bce_loss = self.bce(pred_scores, cls_target)
+        if pred_obj is not None:
+            bce_loss *= fg_mask.unsqueeze(-1)
+        elif ignored_background is not None:
+            bce_loss.masked_fill_(ignored_background, 0)
         if self.class_weights is not None:
             bce_loss *= self.class_weights
-        loss[1] = bce_loss.sum() / target_scores_sum  # BCE
+        loss[1] = bce_loss.sum() / target_scores_sum
 
-        # Obj loss over all anchors (P(object)), target = CIoU of matched boxes at positives
-        obj_target = torch.zeros_like(pred_obj)
-        obj_target[fg_mask] = (
-            bbox_iou(pred_bboxes[fg_mask], (target_bboxes / stride_tensor)[fg_mask], xywh=False, CIoU=True)
-            .reshape(-1, 1)
-            .detach()
-            .clamp(0)
-            .to(dtype)
-        )
-        loss[3] = self.bce(pred_obj, obj_target).sum() / target_scores_sum  # BCE
+        if pred_obj is not None:
+            obj_target = torch.zeros_like(pred_obj)
+            obj_target[fg_mask] = (
+                bbox_iou(pred_bboxes[fg_mask], (target_bboxes / stride_tensor)[fg_mask], xywh=False, CIoU=True)
+                .reshape(-1, 1)
+                .detach()
+                .clamp(0)
+                .to(dtype)
+            )
+            obj_bce = self.bce(pred_obj, obj_target)
+            if ignored_background is not None:
+                obj_bce.masked_fill_(ignored_background, 0)
+            loss[3] = obj_bce.sum() / target_scores_sum * getattr(self.hyp, "obj", 1.0)
 
         # Bbox loss: zero on an empty foreground, and pred_distri stays in the graph either way
         loss[0], loss[2] = self.bbox_loss(
@@ -119,9 +124,21 @@ class ObjectnessLoss(v8DetectionLoss):
         loss[0] *= self.hyp.box  # box gain
         loss[1] *= self.hyp.cls  # cls gain
         loss[2] *= self.hyp.dfl  # dfl gain
-        loss[3] *= getattr(self.hyp, "obj", 1.0)  # obj gain
         return (
             (fg_mask, target_gt_idx, target_bboxes, anchor_points, stride_tensor),
             loss,
             dict(zip(self.loss_names, loss.detach())),
-        )  # loss(box, cls, dfl, obj)
+        )
+
+
+class ObjectnessLoss(IgnoreRegionLoss):
+    """Detection loss with YOLOv5-style objectness and classification targets."""
+
+    def __init__(self, model: torch.nn.Module, tal_topk: int = 10, tal_topk2: int | None = None):
+        """Args:
+        model (torch.nn.Module): Model whose head provides nc, reg_max and stride.
+        tal_topk (int): Number of top anchors per ground truth in the TaskAlignedAssigner.
+        tal_topk2 (int | None): Optional second-stage top-k selection for one-to-one assignment.
+        """
+        super().__init__(model, tal_topk, tal_topk2)
+        self.loss_names = self.loss_names + ("obj_loss",)
