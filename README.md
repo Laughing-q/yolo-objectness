@@ -45,11 +45,26 @@ model.train(trainer=ObjectnessTrainer, data="data.yaml", epochs=100)  # objectne
 
 ### Optional ignore regions
 
-Set `ignore_regions: true` in `data.yaml`. For `images/train/board.jpg`, put rectangles in `labels/train/board.ignore`, one normalized `cx cy w h` row per rectangle. For example, `0.75 0.25 0.20 0.30` describes a rectangle centered at 75% of the image width and 25% of the image height. Use the same layout for validation images. Missing and empty region files are allowed. Keep class IDs and labeled objects in the usual `.txt` files.
+```text
+data.yaml                   # ignore_regions: true
+images/train/board.jpg      # image
+labels/train/board.txt      # regular YOLO labels
+labels/train/board.ignore   # one normalized cx cy w h rectangle per line
+```
 
-Both `train.py` arms carry the rectangles through image augmentations. During training, background anchors with centers inside those rectangles are excluded from classification loss in the baseline arm and objectness loss in the objectness arm. The fixed anchor centers keep the mask independent of the boxes the model predicts. Labeled positives still contribute their full loss.
+A `board.ignore` row could be `0.75 0.25 0.20 0.30`. Missing and empty files are allowed. Add sidecars under `labels/val/` to enable filtering for validation images too.
 
-During validation, including `analyze.py`, a postprocessed detection is excluded from metrics when an ignore rectangle covers at least half of its predicted area, unless it has at least 0.5 IoU with a same-class label. Omit region files from the validation split to score every detection there. For standalone Python use, pass the trainers and validator explicitly:
+```mermaid
+flowchart TD
+    T["Training<br/>Augment image and regions together"] --> A{"Background anchor's fixed<br/>center inside a region?"}
+    A -->|Yes| B["Skip background loss<br/>Classification in baseline<br/>Objectness in objectness arm"]
+    A -->|No| C["Use normal loss<br/>Labeled positives still count"]
+    V["Validation<br/>Check postprocessed detections"] --> D{"Region covers ≥50% of detection area<br/>and no same-class label at IoU ≥0.50?"}
+    D -->|Yes| E["Exclude from metrics"]
+    D -->|No| F["Score normally"]
+```
+
+Pass the overrides explicitly for standalone Python use.
 
 ```python
 from objexp import IgnoreRegionTrainer, IgnoreRegionValidator
